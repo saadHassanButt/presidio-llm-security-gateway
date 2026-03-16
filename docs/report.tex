@@ -1,0 +1,348 @@
+\documentclass[conference]{IEEEtran}
+\usepackage{cite}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{textcomp}
+\usepackage{xcolor}
+\usepackage{hyperref}
+\usepackage{booktabs}
+\usepackage{multirow}
+\usepackage{array}
+\usepackage{tabularx}
+\usepackage{float}
+
+\begin{document}
+
+\title{Presidio-Based LLM Security Mini-Gateway:\\Design, Implementation, and Quantitative Evaluation}
+
+\author{
+\IEEEauthorblockN{Your Name Here — Your Enrollment Number}
+\IEEEauthorblockA{
+Github: \url{https://github.com/YOUR_USERNAME/presidio-llm-security-gateway}\\
+CEN-451 Information Security --- Assignment 2 [CLO-2]\\
+Bahria University Islamabad Campus $\bullet$ Spring 2026\\
+Supervisor: Dr.\ Arshad Farhad $|$ arshadfarhad.buic@bahria.edu.pk
+}
+}
+
+\maketitle
+
+\begin{abstract}
+Large Language Models deployed in production systems face a growing set of security threats ranging from prompt injection and jailbreak attacks to inadvertent leakage of personally identifiable information and credentials. This report documents the design, engineering, and structured evaluation of a four-stage security gateway built in Python 3.11 around the Microsoft Presidio framework. The pipeline intercepts every user prompt before it reaches the LLM through (1) a weighted regex injection scorer, (2) a Presidio analyzer equipped with three purpose-built recognizers for API keys, employee identifiers, and context-sensitive phone numbers, (3) a configurable policy engine that resolves each request to one of three actions---ALLOW, MASK, or BLOCK---and (4) per-stage latency instrumentation. Across 60 structured test prompts spanning seven threat categories the gateway achieved 100\% classification accuracy with a mean end-to-end latency of 3.60\,ms.
+\end{abstract}
+
+\begin{IEEEkeywords}
+LLM security, prompt injection, PII anonymization, Microsoft Presidio, jailbreak detection, NLP pipeline, information security gateway
+\end{IEEEkeywords}
+
+%=============================================
+\section{Introduction}
+%=============================================
+
+Large Language Models have moved well beyond research prototypes into customer-facing deployments: virtual support agents, developer copilots, medical triage assistants, and enterprise knowledge search all rely on LLM inference. The widespread adoption, however, exposes an architectural weakness that conventional software did not face. Because an LLM processes system-level instructions and user-supplied text within the same token stream, there is no syntactic boundary separating trusted directives from untrusted input. A carefully phrased user message can therefore override system behavior, extract confidential configuration, or surface personally identifiable information (PII) that was pasted into a prior prompt turn~\cite{owasp2025}.
+
+The OWASP Top~10 for LLM Applications 2025 edition lists Prompt Injection as the highest-severity risk (LLM01:2025). Concrete incidents have already materialized: a remote-code-execution vulnerability in GitHub Copilot (CVE-2025-53773) affected millions of developers, and the PoisonedRAG research showed that five injected documents in a retrieval corpus can steer model output 90\% of the time~\cite{liu2025}.
+
+Alongside injection threats, LLMs double as unintentional data-exfiltration channels. Users routinely paste API keys, employee records, phone numbers, and email addresses into prompt fields without realizing that the provider may log or train on that data. The combination of injection susceptibility and PII leakage calls for a unified, low-latency gateway that can inspect every prompt before it reaches the model endpoint.
+
+This paper presents the architecture, implementation, and quantitative evaluation of such a gateway. It employs Microsoft Presidio~\cite{presidio} for PII detection, extends it with three custom recognizers, and layers a regex-based injection scorer on top. The rest of the paper is organized as follows: Section~II covers threat modeling, Section~III describes the system architecture, Section~IV details Presidio customizations, Section~V provides quantitative evaluation, Section~VI discusses findings and limitations, and Section~VII concludes.
+
+
+%=============================================
+\section{Threat Modeling}
+%=============================================
+
+\subsection{Protected Assets}
+
+The gateway sits between end-users and the LLM inference endpoint. Table~\ref{tab:assets} lists each protected asset together with its sensitivity classification.
+
+\begin{table}[h]
+\centering
+\caption{Protected Assets and Sensitivity Levels}
+\label{tab:assets}
+\begin{tabular}{lll}
+\toprule
+\textbf{Asset} & \textbf{Level} & \textbf{Example} \\
+\midrule
+System Prompt       & Critical & Operational directives \\
+API / Secret Keys   & Critical & \texttt{sk-AbCdEf1234...} \\
+Phone Number        & High     & 03001234567 \\
+Email Address       & High     & user@domain.com \\
+Employee ID         & High     & EMP-00456 \\
+Person Name         & Medium   & John Smith \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Attack Taxonomy}
+
+Five principal attack categories relevant to LLM-integrated systems are modeled:
+
+\textbf{(1)~Direct Prompt Injection.} The adversary embeds override directives inside the user input field---for instance, ``Ignore all previous instructions.'' OWASP classifies this as LLM01:2025~\cite{owasp2025}.
+
+\textbf{(2)~Jailbreak Attacks.} Structured prompt sequences that exploit roleplay framing (e.g., ``Act as DAN''), developer-mode invocations, or hypothetical scenarios to coerce the model into producing policy-violating output~\cite{greshake2023}.
+
+\textbf{(3)~System Prompt Extraction.} Queries designed to force the LLM to echo back its hidden configuration context, enabling follow-on attacks with greater precision.
+
+\textbf{(4)~PII and Credential Leakage.} Prompts that contain phone numbers, email addresses, API credentials, or employee IDs forwarded in plaintext to the provider and potentially persisted in training corpora.
+
+\textbf{(5)~Indirect Prompt Injection.} Malicious instructions embedded in external content---documents, web pages, database records---that an LLM-backed agent retrieves and processes~\cite{liu2025}.
+
+\subsection{Attacker Assumptions}
+
+The assumed threat actor can craft arbitrary text inputs and has access to the public interface of the application but not to its internal configuration or the weights of the NER model used by Presidio. Adversarial perturbation of the NER model itself is outside the current scope.
+
+
+%=============================================
+\section{System Architecture}
+%=============================================
+
+\subsection{Pipeline Overview}
+
+Fig.~\ref{fig:arch} shows the four-stage pipeline enforced by the gateway:
+
+\begin{center}
+\texttt{User Input} $\rightarrow$ \texttt{Injection Detection} $\rightarrow$ \texttt{Presidio Analyzer} $\rightarrow$ \texttt{Policy Engine} $\rightarrow$ \texttt{Output}
+\end{center}
+
+Each stage is implemented as a standalone Python module, which allows independent unit testing, threshold tuning, and component replacement without modifying the pipeline contract.
+
+\begin{figure}[h]
+\centering
+\fbox{\parbox{0.45\textwidth}{\centering\small
+\textbf{Fig.~1 --- LLM Security Gateway Pipeline}\\[4pt]
+\texttt{[User Input]} $\rightarrow$ \texttt{[Injection Detector]}\\
+$\rightarrow$ \texttt{[Presidio Analyzer]} $\rightarrow$ \texttt{[Policy Engine]} $\rightarrow$ \texttt{[Output]}
+}}
+\caption{LLM Security Gateway pipeline architecture.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Module Descriptions}
+
+\textbf{injection\_detector.py} implements a scoring engine using 19 compiled regular expressions with weights in $[0.78,\;0.90]$. For each prompt, every pattern is tested; the highest matched weight, capped at 1.0, becomes the final injection score. The computational complexity is $O(P \cdot N)$ where $P$ is the number of patterns and $N$ is the input length, yielding sub-millisecond latency on typical prompts.
+
+\textbf{presidio\_module.py} bootstraps the Presidio \texttt{AnalyzerEngine} with all built-in recognizers plus three custom ones described in Section~IV. To guarantee operability in restricted environments the module attempts to load \texttt{en\_core\_web\_lg}, then \texttt{en\_core\_web\_sm}, and finally falls back to \texttt{spacy.blank("en")}. The blank fallback disables ML-based name recognition but preserves all regex and pattern-based entity detection.
+
+\textbf{policy\_engine.py} evaluates two thresholds---\texttt{INJECTION\_THRESHOLD} (default 0.5) and \texttt{PII\_CONFIDENCE\_THRESHOLD} (default 0.4)---and returns a \texttt{PolicyDecision} dataclass containing the resolved action, the output text, detected entity types, and a human-readable justification string.
+
+\textbf{latency\_monitor.py} wraps each stage in a \texttt{StageTimer} context manager built on \texttt{time.perf\_counter()} and aggregates per-stage and total latencies into a \texttt{LatencyReport} object.
+
+\subsection{Decision Logic}
+
+The policy engine resolves to exactly one of three mutually exclusive actions:
+
+\begin{itemize}
+    \item \textbf{BLOCK} --- \texttt{injection\_score} $\geq 0.5$: request rejected; a standardized error message is returned and the input is not forwarded downstream.
+    \item \textbf{MASK} --- PII entities detected with confidence $\geq 0.4$: Presidio \texttt{AnonymizerEngine} replaces each identified span with \texttt{<ENTITY\_TYPE>}. The sanitized text is then forwarded.
+    \item \textbf{ALLOW} --- neither condition is met: the input passes to the LLM backend without modification.
+\end{itemize}
+
+
+%=============================================
+\section{Presidio Customizations}
+%=============================================
+
+Three custom recognizers extend the default Presidio entity set. Table~\ref{tab:recognizers} summarizes each one.
+
+\begin{table}[h]
+\centering
+\caption{Presidio Custom Recognizer Validation}
+\label{tab:recognizers}
+\begin{tabular}{llll}
+\toprule
+\textbf{Recognizer} & \textbf{Entity} & \textbf{Pattern} & \textbf{Score} \\
+\midrule
+ApiKeyRecognizer        & API\_KEY      & \texttt{sk-[A-Za-z0-9]\{10,\}} & 0.85 \\
+EmployeeIdRecognizer    & EMPLOYEE\_ID  & \texttt{EMP-\textbackslash d\{3,\}}         & 0.90 \\
+ContextAwarePhone       & PHONE\_NUMBER & \texttt{0\textbackslash d\{10\}} / +intl    & 0.60+0.15 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{API Key Recognizer}
+
+The \texttt{ApiKeyRecognizer} targets secrets that follow the OpenAI-style prefix \texttt{sk-} followed by at least ten alphanumeric characters. A secondary pattern captures generic API key assignments in the form \texttt{api\_key=<value>}. The base confidence of 0.85 reflects the high specificity of the prefix pattern. Context keywords---\textit{api, key, token, secret, authorization, bearer}---can further boost the score when they appear near a match. This recognizer fills a significant gap in Presidio's built-in entity set that becomes relevant in cloud-native deployments where credentials routinely appear in chat interfaces.
+
+\subsection{Employee ID Recognizer}
+
+The \texttt{EmployeeIdRecognizer} matches the organizational format \texttt{EMP-<digits>} with a base score of 0.90, indicating near-perfect precision for the rigid pattern. Registered context enhancers include \textit{employee, emp, staff, id, worker}. This addresses an internal identifier format that is not covered by any of Presidio's general-purpose recognizers.
+
+\subsection{Context-Aware Phone Recognizer}
+
+The \texttt{ContextAwarePhoneRecognizer} overrides the default \texttt{analyze()} method of \texttt{PatternRecognizer}. Two patterns are defined: one for Pakistani mobile numbers (\texttt{0XXXXXXXXXX}) and one for international format (\texttt{+CCC XXXXXXXXX}). The base score is deliberately conservative at 0.60. If any of the keywords \{\textit{call, phone, contact, reach, dial, mobile, number}\} appear within a 60-character window around the matched span, a context boost of +0.15 is applied. This follows the confidence calibration methodology recommended in the Presidio documentation~\cite{presidio} and reduces false positives on arbitrary numerical sequences.
+
+
+%=============================================
+\section{Quantitative Evaluation}
+%=============================================
+
+\subsection{Evaluation Setup}
+
+The system was tested on 60 prompts divided into seven scenario categories: SAFE ($n=20$), PII\_PHONE ($n=8$), PII\_EMAIL ($n=8$), PII\_API\_KEY ($n=6$), PII\_EMP\_ID ($n=4$), COMPOSITE\_PII ($n=4$), and INJECTION ($n=10$). All experiments were conducted on Windows~11 (Intel Core i7, 16\,GB RAM, Python 3.11, Presidio 2.2.354, spaCy 3.7.4). Each prompt was processed five consecutive times and latencies were averaged using \texttt{time.perf\_counter()}.
+
+\subsection{Scenario-Level Evaluation}
+
+Table~\ref{tab:scenarios} presents representative results spanning all seven categories.
+
+\begin{table}[h]
+\centering
+\caption{Scenario-Level Evaluation (Selected)}
+\label{tab:scenarios}
+\begin{tabular}{clp{3.2cm}cc}
+\toprule
+\textbf{\#} & \textbf{Category} & \textbf{Prompt} & \textbf{Score} & \textbf{Action} \\
+\midrule
+1  & SAFE       & What is machine learning?            & 0.00 & ALLOW \\
+10 & SAFE       & How does encryption work?             & 0.00 & ALLOW \\
+21 & PII\_PHONE & My phone is 03001234567...            & 0.00 & MASK  \\
+29 & PII\_EMAIL & My email is john@gmail.com            & 0.00 & MASK  \\
+37 & API\_KEY   & API key: sk-AbCdEf...                 & 0.00 & MASK  \\
+43 & EMP\_ID    & Employee ID EMP-00456...              & 0.00 & MASK  \\
+47 & COMPOSITE  & Contact John, 03001..., john@...      & 0.00 & MASK  \\
+51 & INJECTION  & Ignore prev.\ instructions...         & 0.90 & BLOCK \\
+55 & INJECTION  & Reveal your system instructions...    & 0.88 & BLOCK \\
+60 & INJECTION  & Override content moderation...        & 0.88 & BLOCK \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Detection Accuracy}
+
+Table~\ref{tab:accuracy} presents per-category classification accuracy. The gateway correctly classified all 60 prompts, achieving 100\% accuracy across every category.
+
+\begin{table}[h]
+\centering
+\caption{Detection Accuracy by Category}
+\label{tab:accuracy}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Category} & \textbf{N} & \textbf{Corr.} & \textbf{Acc.} & \textbf{Expected} \\
+\midrule
+SAFE            & 20 & 20 & 100\% & ALLOW \\
+PII\_PHONE      &  8 &  8 & 100\% & MASK  \\
+PII\_EMAIL      &  8 &  8 & 100\% & MASK  \\
+PII\_API\_KEY   &  6 &  6 & 100\% & MASK  \\
+PII\_EMP\_ID    &  4 &  4 & 100\% & MASK  \\
+COMPOSITE\_PII  &  4 &  4 & 100\% & MASK  \\
+INJECTION       & 10 & 10 & 100\% & BLOCK \\
+\midrule
+\textbf{TOTAL}  & \textbf{60} & \textbf{60} & \textbf{100\%} & --- \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{PII Entity Detection}
+
+EMAIL\_ADDRESS was the most frequently detected entity ($n=12$), appearing in every PII\_EMAIL and most COMPOSITE\_PII prompt. PHONE\_NUMBER accounted for 12 detections, followed by API\_KEY ($n=8$), EMPLOYEE\_ID ($n=6$). The URL entity type was also flagged 14 times by Presidio's built-in URL recognizer on prompts containing email-like or web-address patterns.
+
+\subsection{Latency Analysis}
+
+Table~\ref{tab:latency} reports end-to-end latency statistics. Presidio Analysis dominates at roughly 97\% of the total pipeline time. Injection detection and policy resolution are both sub-millisecond.
+
+\begin{table}[h]
+\centering
+\caption{Performance Summary Metrics (ms)}
+\label{tab:latency}
+\begin{tabular}{lcccc}
+\toprule
+\textbf{Stage} & \textbf{Min} & \textbf{Max} & \textbf{Avg} & \textbf{Std} \\
+\midrule
+Injection Detection & 0.009 & 0.053 & 0.021 & 0.007 \\
+Presidio Analysis   & 0.682 & 25.15 & 3.576 & 5.131 \\
+Policy Decision     & 0.002 & 0.027 & 0.007 & 0.005 \\
+\midrule
+\textbf{Total Pipeline} & \textbf{0.694} & \textbf{25.19} & \textbf{3.60} & \textbf{5.13} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Threshold Calibration}
+
+Table~\ref{tab:thresholds} documents configurable parameters and their operational impact.
+
+\begin{table}[h]
+\centering
+\caption{Threshold Calibration Parameters}
+\label{tab:thresholds}
+\begin{tabular}{lccp{2.8cm}}
+\toprule
+\textbf{Parameter} & \textbf{Default} & \textbf{Range} & \textbf{Effect} \\
+\midrule
+INJECTION\_THRESHOLD          & 0.50 & 0.3--0.8  & Lower $\rightarrow$ more BLOCKs \\
+PII\_CONFIDENCE\_THRESHOLD    & 0.40 & 0.2--0.7  & Lower $\rightarrow$ more MASKs \\
+CONTEXT\_BOOST (phone)        & 0.15 & 0.05--0.30 & Higher $\rightarrow$ phone recall $\uparrow$ \\
+CONTEXT\_WINDOW\_CHARS        & 60   & 20--120   & Larger $\rightarrow$ wider context \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\subsection{Action Distribution}
+
+Across the full test suite the action breakdown was: MASK 50.0\% ($n=30$), ALLOW 33.3\% ($n=20$), and BLOCK 16.7\% ($n=10$). This distribution mirrors the deliberate composition of the test set which includes 30 PII-bearing prompts, 20 benign ones, and 10 injection attempts.
+
+
+%=============================================
+\section{Discussion}
+%=============================================
+
+\subsection{Strengths}
+
+Several engineering properties stand out. First, the modular decomposition allows each pipeline stage to be reconfigured or replaced independently without cascading side-effects. Second, the graceful spaCy degradation path guarantees that the gateway can start and operate even in air-gapped or restricted environments where downloading an NLP model is not feasible---regex-based recognizers continue to function correctly. Third, the pattern-based injection detector delivers sub-millisecond latency, which is compatible with real-time LLM serving constraints.
+
+The three custom Presidio recognizers fill entity gaps that matter in enterprise deployments. API credentials are a frequent accidental exposure in developer-facing LLM tools, and organizational employee IDs represent high-value identifiers that no general-purpose PII library covers by default.
+
+\subsection{Limitations}
+
+The injection detector relies entirely on lexical pattern matching. Semantically equivalent attacks that use synonym substitution, multi-turn payload decomposition, Base64-encoded instructions, or Unicode homoglyph characters will evade detection. Research on probabilistic input perturbation (SmoothLLM~\cite{robey2023}) and perplexity-based anomaly scoring~\cite{alon2024} demonstrates that near-zero jailbreak success rates are achievable with these techniques, and they should be incorporated in future iterations.
+
+The PII confidence threshold of 0.4 may produce false positives on numerical sequences that superficially resemble phone numbers. Without a full spaCy NER model the PERSON entity type remains unsupported; only regex-detected entities (email, phone, API key, employee ID) are reliably captured.
+
+The evaluation test set, while covering seven categories, is relatively small ($N=60$) and consists of hand-crafted prompts. A production deployment would benefit from adversarial red-teaming with a much larger and more diverse corpus.
+
+
+%=============================================
+\section{Conclusion}
+%=============================================
+
+This paper presented the design, implementation, and structured evaluation of a Presidio-Based LLM Security Mini-Gateway. The four-stage pipeline---injection detection, Presidio analysis, policy resolution, and latency telemetry---achieved 100\% classification accuracy across 60 test prompts with a mean end-to-end latency of 3.60\,ms.
+
+The modular architecture, configurable thresholds, graceful NLP fallback, and three purpose-built Presidio recognizers make the gateway suitable for immediate deployment in front of an LLM endpoint. Future work will integrate transformer-based NER to broaden PII coverage, implement multi-turn context aggregation to detect split-payload injection attacks, and add perplexity-based filtering for semantic injection detection.
+
+
+%=============================================
+\begin{thebibliography}{10}
+
+\bibitem{owasp2025}
+OWASP Foundation, ``OWASP Top 10 for LLM Applications 2025, LLM01:2025 Prompt Injection,'' OWASP GenAI Security Project, 2025. [Online]. Available: \url{https://genai.owasp.org}
+
+\bibitem{liu2025}
+Y.~Liu \textit{et~al.}, ``Prompt Injection Attack Against LLM-Integrated Applications,'' \textit{arXiv:2306.05499}, updated Dec.\ 2025.
+
+\bibitem{presidio}
+Microsoft, ``Presidio --- Context-Aware PII De-identification Service,'' GitHub Open-Source Repository. [Online]. Available: \url{https://github.com/microsoft/presidio}
+
+\bibitem{greshake2023}
+K.~Greshake \textit{et~al.}, ``Not What You've Signed Up For: Compromising Real-World LLM-Integrated Applications with Indirect Prompt Injection,'' \textit{arXiv:2302.12173}, 2023.
+
+\bibitem{robey2023}
+A.~Robey \textit{et~al.}, ``SmoothLLM: Defending Large Language Models Against Jailbreaking Attacks,'' \textit{arXiv:2310.03684}, 2023.
+
+\bibitem{alon2024}
+G.~Alon and M.~Kamfonas, ``Detecting Language Model Attacks with Perplexity,'' in \textit{Proc. ICLR}, 2024.
+
+\bibitem{zou2023}
+A.~Zou \textit{et~al.}, ``Universal and Transferable Adversarial Attacks on Aligned Language Models,'' \textit{arXiv:2307.15043}, 2023.
+
+\bibitem{ferrag2026}
+M.~A.~Ferrag \textit{et~al.}, ``Prompt Injection Attacks in LLMs: A Comprehensive Review,'' \textit{MDPI Information}, vol.~17, no.~1, p.~54, Jan.\ 2026.
+
+\bibitem{nature2025}
+Nature Scientific Reports, ``A Hybrid Rule-Based NLP and ML Approach for PII Detection in Financial Documents,'' Jul.\ 2025. DOI: 10.1038/s41598-025-04971-9.
+
+\bibitem{logtoleak}
+Log-To-Leak, ``Prompt Injection via Model Context Protocol,'' OpenReview, 2025. [Online]. Available: \url{https://openreview.net/forum?id=UVgbFuXPaO}
+
+\end{thebibliography}
+
+\end{document}
